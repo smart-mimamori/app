@@ -146,7 +146,7 @@
     const labels = {
       1: { title: '室温の推移', legend: '室温（℃）', unit: '℃' },
       2: { title: '湿度の推移', legend: '湿度（%）', unit: '%' },
-      3: { title: 'ガスセンサー値の推移', legend: 'ガスセンサー値（校正前）', unit: '' }
+      3: { title: 'ガス・煙の検知履歴', legend: 'ガス・煙（1＝検知／0＝なし）', unit: '' }
     };
     const AUDIO_BUCKET = cfg.supabaseBucket || 'recordings';
     const AUDIO_OBJECT = cfg.latestAudioPath || 'latest.wav';
@@ -399,6 +399,14 @@
     let selectedRangeDays = 1;
     let previousSensorState = {};
     let wakeEvents = [];
+    const WAKE_SETTINGS_KEY = 'indoorMonitorWakeSettings';
+    let wakeSettings = loadWakeSettings();
+    let wakeLateNotifiedDate = localStorage.getItem('indoorMonitorWakeLateNotifiedDate') || '';
+    let wakeRecords = [];
+    let wakeBaselinePromise = null;
+    // field3（ガス・煙）は 0＝検知なし／1＝検知 の2値
+    const GAS_THRESHOLD = 1;
+    const isGasDetected = v => v !== null && v !== undefined && v !== '' && Number(v) >= GAS_THRESHOLD;
     let dashboardSettings = loadDashboardSettings();
     let recentEvents = loadEvents();
 
@@ -406,11 +414,12 @@
       const defaults = {
         fanMode: 'AUTO', fanOn: false,
         notifyDoor: true, notifyGas: true, notifyCall: true,
-        gasThreshold: 400
+        notifyWakeLate: false, gasThreshold: GAS_THRESHOLD
       };
       try {
         const saved = JSON.parse(localStorage.getItem(DASHBOARD_KEY) || 'null');
-        return saved ? { ...defaults, ...saved } : defaults;
+        // ガスセンサーはDO出力（検知=1／未検知=0）。旧版で保存された400などは使わない
+        return saved ? { ...defaults, ...saved, gasThreshold: GAS_THRESHOLD } : defaults;
       } catch (_) { return defaults; }
     }
 
@@ -419,6 +428,77 @@
         localStorage.setItem(DASHBOARD_KEY, JSON.stringify(dashboardSettings));
       } catch (error) {
         console.warn('ダッシュボード設定を保存できません:', error);
+      }
+    }
+
+    function loadWakeSettings() {
+      try {
+        const value = JSON.parse(localStorage.getItem(WAKE_SETTINGS_KEY) || '{}');
+        return { lateMinutes: Math.max(1, Math.min(720, Number(value.lateMinutes) || 60)) };
+      } catch (_) { return { lateMinutes: 60 }; }
+    }
+    function saveWakeSettings() {
+      try { localStorage.setItem(WAKE_SETTINGS_KEY, JSON.stringify(wakeSettings)); }
+      catch (error) { console.warn('起床通知設定を保存できません:', error); }
+    }
+
+    // ベッドセンサーが3時間以上連続してONになった区間を睡眠とみなし、
+    // その後OFFになった時刻を起床時刻として記録する。
+    function buildWakeRecords(list) {
+      const ordered = [...list].filter(f => f.created_at && f.field5 !== null && f.field5 !== '')
+        .sort((a,b) => new Date(a.created_at) - new Date(b.created_at));
+      const records = [];
+      let occupiedSince = null, sleeping = false, lastTime = null;
+      for (const feed of ordered) {
+        const t = new Date(feed.created_at).getTime();
+        if (!Number.isFinite(t)) continue;
+        const occupied = Number(feed.field5) >= 1;
+        if (lastTime !== null && t - lastTime > 3 * 60 * 1000) {
+          occupiedSince = occupied ? t : null;
+          sleeping = false;
+        }
+        if (occupied) {
+          if (occupiedSince === null) occupiedSince = t;
+          if (t - occupiedSince >= 3 * 60 * 60 * 1000) sleeping = true;
+        } else {
+          if (sleeping) {
+            const d = new Date(t);
+            records.push({ time: t, date: `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}` });
+          }
+          occupiedSince = null;
+          sleeping = false;
+        }
+        lastTime = t;
+      }
+      return records;
+    }
+    function averageWakeMinutes(records) {
+      const today = localDateKey(new Date());
+      const cutoff = Date.now() - 7 * 86400000;
+      const recent = records.filter(r => r.date !== today && r.time >= cutoff);
+      if (!recent.length) return null;
+      return recent.reduce((sum,r) => { const d = new Date(r.time); return sum + d.getHours()*60 + d.getMinutes(); }, 0) / recent.length;
+    }
+    function localDateKey(d) {
+      return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+    }
+    function checkWakeLateNotification() {
+      if (!dashboardSettings.notifyWakeLate || !wakeRecords.length) return;
+      const avg = averageWakeMinutes(wakeRecords);
+      if (avg === null) return;
+      const today = localDateKey(new Date());
+      if (wakeLateNotifiedDate === today) return;
+      const now = new Date();
+      const nowMinutes = now.getHours()*60 + now.getMinutes();
+      const expected = avg + wakeSettings.lateMinutes;
+      const todayWake = wakeRecords.some(r => r.date === today);
+      if (!todayWake && nowMinutes >= expected && Number(latestFeed?.field5) >= 1) {
+        const hh = String(Math.floor(avg/60)%24).padStart(2,'0');
+        const mm = String(Math.round(avg)%60).padStart(2,'0');
+        showBrowserNotification('起床が遅れています', `普段の起床時刻（${hh}:${mm}）から${wakeSettings.lateMinutes}分以上経過しています。`);
+        logEvent('通知', '起床遅れの通知を送信しました');
+        wakeLateNotifiedDate = today;
+        localStorage.setItem('indoorMonitorWakeLateNotifiedDate', today);
       }
     }
 
@@ -462,6 +542,7 @@
         const body = document.createElement('span');
         const tag = document.createElement('span');
         tag.className = 'event-tag';
+        tag.dataset.cat = event.category;
         tag.textContent = event.category;
         body.append(tag, document.createTextNode(event.message));
         li.append(time, body);
@@ -476,7 +557,12 @@
         button.setAttribute('aria-pressed', String(active));
       });
       const badge = $('fanStateBadge');
-      if (badge) badge.textContent = dashboardSettings.fanOn ? 'ON指示済み' : 'OFF指示済み';
+      if (badge) {
+        badge.textContent = dashboardSettings.fanOn ? 'ON指示済み' : 'OFF指示済み';
+        badge.className = 'pill sm ' + (dashboardSettings.fanOn ? 'warn' : 'idle');
+      }
+      const autoSection = $('autoSection');
+      if (autoSection) autoSection.classList.toggle('off', dashboardSettings.fanMode !== 'AUTO');
       const on = $('fanOnBtn');
       const off = $('fanOffBtn');
       if (on) on.disabled = dashboardSettings.fanMode !== 'MANUAL';
@@ -567,7 +653,7 @@
       if ($('fanSpeedDownBtn')) $('fanSpeedDownBtn').addEventListener('click', () => sendFanSpeedCommand('DOWN'));
 
       // 通知スイッチの保存
-      ['notifyDoor', 'notifyGas', 'notifyCall'].forEach(id => {
+      ['notifyDoor', 'notifyGas', 'notifyCall', 'notifyWakeLate'].forEach(id => {
         const input = $(id);
         if (!input) return;
         input.checked = Boolean(dashboardSettings[id]);
@@ -590,6 +676,17 @@
           }
         });
       });
+
+      const wakeLateInput = $('wakeLateMinutes');
+      if (wakeLateInput) {
+        wakeLateInput.value = String(wakeSettings.lateMinutes);
+        wakeLateInput.addEventListener('change', () => {
+          wakeSettings.lateMinutes = Math.max(1, Math.min(720, Number(wakeLateInput.value) || 60));
+          wakeLateInput.value = String(wakeSettings.lateMinutes);
+          saveWakeSettings();
+          syncPushPreferences().catch(error => console.warn('起床通知設定の同期エラー:', error));
+        });
+      }
 
       if ($('testNotificationBtn')) $('testNotificationBtn').addEventListener('click', async () => {
         const status = $('notificationStatus');
@@ -673,6 +770,8 @@
             ? '在床あり'
             : '離床中';
         }
+        current.className = 'pill ' + ((bedValue === null || bedValue === undefined || bedValue === '')
+          ? 'idle' : (Number(bedValue) >= 1 ? 'info' : 'ok'));
       }
     
       if (summary) {
@@ -727,10 +826,14 @@
         renderWakeHistory();
         logEvent('ベッド', message);
       }
-      if (Number.isFinite(current.gas) && previousSensorState.gas !== undefined &&
-          current.gas >= dashboardSettings.gasThreshold && previousSensorState.gas < dashboardSettings.gasThreshold) {
-        logEvent('ガス', '設定しきい値を超えました（校正前の値）');
-        if (dashboardSettings.notifyGas) showBrowserNotification('ガスセンサー', 'しきい値を超えました。現地を確認してください。');
+      if (Number.isFinite(current.gas) && Number.isFinite(previousSensorState.gas) &&
+          current.gas >= GAS_THRESHOLD && previousSensorState.gas < GAS_THRESHOLD) {
+        logEvent('ガス', 'ガス・煙を検知しました');
+        if (dashboardSettings.notifyGas) showBrowserNotification('ガス・煙を検知', 'ガス・煙を検知しました。現地を確認してください。');
+      }
+      if (Number.isFinite(current.gas) && Number.isFinite(previousSensorState.gas) &&
+          current.gas < GAS_THRESHOLD && previousSensorState.gas >= GAS_THRESHOLD) {
+        logEvent('ガス', 'ガス・煙の検知がなくなりました');
       }
       previousSensorState = current;
       renderWakeHistory();
@@ -781,7 +884,7 @@
       }
       const response = await fetch(cfg.pushFunctionUrl, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': cfg.supabaseAnonKey, 'Authorization': `Bearer ${cfg.supabaseAnonKey}` },
-        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall }, gasThreshold: Number(dashboardSettings.gasThreshold) || 400 })
+        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall, wakeLate: !!dashboardSettings.notifyWakeLate }, gasThreshold: GAS_THRESHOLD, wakeLateMinutes: wakeSettings.lateMinutes })
       });
       if (!response.ok) throw new Error('通知登録に失敗しました (HTTP ' + response.status + ')');
       return true;
@@ -794,7 +897,7 @@
       if (!subscription) return;
       const response = await fetch(cfg.pushFunctionUrl, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': cfg.supabaseAnonKey, 'Authorization': `Bearer ${cfg.supabaseAnonKey}` },
-        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall }, gasThreshold: Number(dashboardSettings.gasThreshold) || 400 })
+        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall, wakeLate: !!dashboardSettings.notifyWakeLate }, gasThreshold: GAS_THRESHOLD, wakeLateMinutes: wakeSettings.lateMinutes })
       });
       if (!response.ok) throw new Error('通知設定の同期に失敗しました');
     }
@@ -979,8 +1082,18 @@
       if (!f) return;
       if ($('temperature')) $('temperature').textContent = fmtNum(f.field1);
       if ($('humidity')) $('humidity').textContent = fmtNum(f.field2);
-      if ($('gas')) $('gas').textContent = fmtNum(f.field3, 0);
-      if ($('door')) $('door').textContent = statusText(f.field4, '開いています', '閉まっています');
+      if ($('gas')) {
+        const noData = f.field3 === null || f.field3 === undefined || f.field3 === '' || !Number.isFinite(Number(f.field3));
+        $('gas').textContent = noData ? '--' : (isGasDetected(f.field3) ? '検知あり' : '検知なし');
+        $('gas').className = 'pill ' + (noData ? 'idle' : (isGasDetected(f.field3) ? 'danger' : 'ok'));
+        const card = $('gasCard');
+        if (card) card.classList.toggle('alarm', !noData && isGasDetected(f.field3));
+      }
+      if ($('door')) {
+        $('door').textContent = statusText(f.field4, '開', '閉');
+        $('door').className = 'pill ' + (f.field4 === null || f.field4 === undefined || f.field4 === ''
+          ? 'idle' : (Number(f.field4) >= 1 ? 'warn' : 'info'));
+      }
       if ($('bed')) $('bed').textContent = statusText(f.field5, '在床あり', '在床なし');
 
       // Field 6 は個別の呼び出しイベントとして履歴から判定する。
@@ -1012,7 +1125,9 @@
         }
       }
 
-      if (f.field1 !== '' && Number(f.field1) >= 30) {
+      if (isGasDetected(f.field3)) {
+        setAlert('error', 'ガス・煙を検知しています', 'ガス・煙センサーが反応しています。すぐに現地を確認してください。', '!');
+      } else if (f.field1 !== '' && Number(f.field1) >= 30) {
         setAlert(
           'warning',
           '室温が高くなっています',
@@ -1132,24 +1247,38 @@
         chartFeeds = list;
         chartFeedsDays = days;
         chartFeedsLoadedAt = Date.now();
+        wakeRecords = buildWakeRecords(chartFeeds);
+        checkWakeLateNotification();
       }).finally(() => { if (chartLoading && chartLoading.promise === promise) chartLoading = null; });
       chartLoading = { days, promise };
       return promise;
     }
 
     // 描画点数を画面幅程度に間引く（区間ごとの平均）
-    function downsample(list, field, maxPoints) {
+    function downsample(list, field, maxPoints, useMax = false) {
       if (list.length <= maxPoints) return list;
       const size = list.length / maxPoints;
       const out = [];
       for (let i = 0; i < maxPoints; i++) {
         const seg = list.slice(Math.floor(i * size), Math.floor((i + 1) * size));
         if (!seg.length) continue;
-        const avg = seg.reduce((a, f) => a + Number(f[field]), 0) / seg.length;
+        const avg = useMax
+          ? Math.max(...seg.map(f => Number(f[field])))
+          : seg.reduce((a, f) => a + Number(f[field]), 0) / seg.length;
         const mid = seg[Math.floor(seg.length / 2)];
         out.push({ ...mid, [field]: avg });
       }
       return out;
+    }
+
+    async function loadWakeBaseline() {
+      if (wakeBaselinePromise) return wakeBaselinePromise;
+      wakeBaselinePromise = fetchRange(30).then(list => {
+        wakeRecords = buildWakeRecords(list);
+        checkWakeLateNotification();
+      }).catch(error => console.warn('起床時刻の基準データ取得エラー:', error))
+        .finally(() => { wakeBaselinePromise = null; });
+      return wakeBaselinePromise;
     }
 
     async function refresh() {
@@ -1183,6 +1312,13 @@
         }
         feeds = Array.isArray(history.feeds) ? history.feeds : [];
         processCallEvents(feeds);
+        const chartWakeRecords = buildWakeRecords(chartFeeds);
+        if (chartWakeRecords.length) {
+          const byTime = new Map(wakeRecords.map(r => [r.time, r]));
+          chartWakeRecords.forEach(r => byTime.set(r.time, r));
+          wakeRecords = [...byTime.values()].sort((a,b) => a.time-b.time);
+        }
+        checkWakeLateNotification();
 
         if (!latestFeed && feeds.length) {
           latestFeed = feeds[feeds.length - 1];
@@ -1226,7 +1362,7 @@
     }
 
     // 7日・30日用：1日ごとの平均値。データのない日は value=null。
-    function buildDailyAverages(list, field, days) {
+    function buildDailyAverages(list, field, days, useMax = false) {
       const today = startOfDay(Date.now());
       const slots = [];
       for (let i = days - 1; i >= 0; i--) {
@@ -1242,11 +1378,79 @@
         // 夏時間のない日本では (day-first)/24h で日数が出る。念のため丸める
         const idx = Math.round((day - first) / 86400000);
         if (idx < 0 || idx >= slots.length) return;
-        slots[idx].sum += Number(f[field]);
+        const v = Number(f[field]);
+        slots[idx].sum = useMax ? Math.max(slots[idx].count ? slots[idx].sum : v, v) : slots[idx].sum + v;
         slots[idx].count += 1;
       });
-      slots.forEach(s => { if (s.count) s.value = s.sum / s.count; });
+      slots.forEach(s => { if (s.count) s.value = useMax ? s.sum : s.sum / s.count; });
       return slots;
+    }
+
+    function drawWakeChart(ctx, w, h, rangeStart, now) {
+      const records = buildWakeRecords(chartFeeds.length ? chartFeeds : feeds)
+        .filter(r => r.time >= rangeStart && r.time <= now);
+      const daily = selectedRangeDays > 1;
+      const color = '#149687';
+      if ($('legendSwatch')) $('legendSwatch').style.background = color;
+      if ($('legendText')) $('legendText').textContent = '起床した時刻（3時間以上在床後の離床時刻）';
+      if ($('chartTitle')) $('chartTitle').textContent = '起床時刻の推移';
+      if ($('chartRange')) $('chartRange').textContent = records.length ? `${records.length}回の起床記録` : '起床記録なし';
+      if ($('chartEmpty')) {
+        $('chartEmpty').textContent = '3時間以上在床した後に離床すると、起床時刻が記録されます。';
+        $('chartEmpty').style.display = records.length ? 'none' : 'grid';
+      }
+      if (!records.length) return;
+      const pad = { l: 54, r: 16, t: 20, b: 38 };
+      const cw = w - pad.l - pad.r, ch = h - pad.t - pad.b;
+      const yMin = 0, yMax = 24*60;
+      const yOf = m => pad.t + ch * (yMax-m)/(yMax-yMin);
+      ctx.font = '12px "Noto Sans JP", system-ui, sans-serif';
+      ctx.strokeStyle = '#eceef1'; ctx.fillStyle = '#6b6f76'; ctx.lineWidth = 1;
+      for (let hr=0; hr<=24; hr+=2) {
+        const y=yOf(hr*60);
+        ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(w-pad.r,y); ctx.stroke();
+        ctx.textAlign='right'; ctx.textBaseline='middle';
+        ctx.fillText(`${String(hr).padStart(2,'0')}:00`,pad.l-7,y);
+      }
+      const average = averageWakeMinutes(wakeRecords);
+      if (average !== null) {
+        const ay = yOf(average);
+        ctx.save();
+        ctx.strokeStyle = '#d6336c'; ctx.setLineDash([6, 5]); ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(pad.l, ay); ctx.lineTo(w-pad.r, ay); ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = '#d6336c'; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+        ctx.fillText(`過去7日平均 ${String(Math.floor(average/60)).padStart(2,'0')}:${String(Math.round(average)%60).padStart(2,'0')}`, pad.l+5, ay-4);
+      }
+      if (daily) {
+        const days=selectedRangeDays, first=new Date(startOfDay(now)); first.setDate(first.getDate()-(days-1));
+        const step=cw/days;
+        for(let i=0;i<days;i++){
+          const d=new Date(first); d.setDate(d.getDate()+i);
+          const x=pad.l+step*(i+.5);
+          ctx.strokeStyle='#f1f3f5';ctx.beginPath();ctx.moveTo(x,pad.t);ctx.lineTo(x,pad.t+ch);ctx.stroke();
+          ctx.fillStyle='#6b6f76';ctx.textAlign='center';ctx.textBaseline='top';
+          ctx.fillText(`${d.getMonth()+1}/${d.getDate()}`,x,pad.t+ch+9);
+        }
+        records.forEach(r=>{
+          const d=new Date(r.time), dayDiff=Math.floor((startOfDay(d)-first)/86400000);
+          if(dayDiff<0||dayDiff>=days)return;
+          const x=pad.l+step*(dayDiff+.5), minutes=d.getHours()*60+d.getMinutes();
+          ctx.beginPath();ctx.arc(x,yOf(minutes),5.5,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+          ctx.fillStyle='#222';ctx.textAlign='center';ctx.textBaseline='bottom';
+          ctx.fillText(`${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`,x,yOf(minutes)-8);
+        });
+      } else {
+        const xOf=t=>pad.l+cw*(t-rangeStart)/(now-rangeStart);
+        records.forEach(r=>{
+          const d=new Date(r.time), minutes=d.getHours()*60+d.getMinutes(),x=xOf(r.time),y=yOf(minutes);
+          ctx.beginPath();ctx.arc(x,y,5.5,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+          ctx.fillStyle='#222';ctx.textAlign='center';ctx.textBaseline='bottom';
+          ctx.fillText(`${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`,x,y-8);
+        });
+        ctx.fillStyle='#6b6f76';ctx.textAlign='center';ctx.textBaseline='top';
+        for(let hr=0;hr<24;hr+=3){const t=new Date(rangeStart);t.setHours(hr,0,0,0);if(t.getTime()<rangeStart)t.setDate(t.getDate()+1);if(t.getTime()>now)continue;const x=xOf(t.getTime());ctx.fillText(`${hr}時`,x,pad.t+ch+9);}
+      }
     }
 
     function drawChart() {
@@ -1266,6 +1470,8 @@
       ctx.clearRect(0, 0, w, h);
 
       const field = 'field' + selectedField;
+      const isGas = String(selectedField) === '3';
+      const isTemp = String(selectedField) === '1';
       const daily = selectedRangeDays > 1;
       const now = Date.now();
       const rangeStart = daily
@@ -1280,14 +1486,20 @@
       );
       const totalCount = filtered.length;
 
+      if (String(selectedField) === '4') {
+        drawWakeChart(ctx, w, h, rangeStart, now);
+        return;
+      }
+
       // 描画する点 {t: 時刻(ms), v: 値}。v=null は欠測（線を切る）
+      // 温度・湿度は1日の平均、ガスは「その日に1回でも検知したか」（最大値）
       let points;
       let slots = null;
       if (daily) {
-        slots = buildDailyAverages(filtered, field, selectedRangeDays);
-        points = slots.map(s => ({ t: s.date.getTime(), v: s.value, n: s.count }));
+        slots = buildDailyAverages(filtered, field, selectedRangeDays, isGas);
+        points = slots.map(s => ({ t: s.date.getTime(), v: s.value }));
       } else {
-        const ds = downsample(filtered, field, Math.max(100, Math.round(w)));
+        const ds = downsample(filtered, field, Math.max(100, Math.round(w)), isGas);
         points = [];
         ds.forEach((f, i) => {
           const t = new Date(f.created_at).getTime();
@@ -1299,30 +1511,34 @@
       const valued = points.filter(p => p.v !== null);
 
       const meta = labels[selectedField];
+      const lineColor = { 1: '#f59f00', 2: '#2f6fdb', 3: '#149687' }[selectedField] || '#2f6fdb';
+      if ($('legendSwatch')) $('legendSwatch').style.background = lineColor;
       if ($('chartTitle')) $('chartTitle').textContent = meta.title;
-      if ($('legendText')) $('legendText').textContent = daily ? `${meta.legend}（1日ごとの平均）` : meta.legend;
+      if ($('legendText')) {
+        $('legendText').textContent = !daily ? meta.legend
+          : isGas ? `${meta.legend}・1日ごと（1回でも検知した日＝検知）`
+          : `${meta.legend}・1日ごとの平均`;
+      }
       if ($('chartRange')) {
         $('chartRange').textContent = !valued.length ? '記録なし'
-          : daily ? `${selectedRangeDays}日・日平均（${valued.length}日分／${totalCount}件）`
+          : daily ? `${selectedRangeDays}日・${isGas ? '日ごと' : '日平均'}（${valued.length}日分／${totalCount}件）`
           : `24時間・${totalCount}件`;
       }
       if ($('chartEmpty')) $('chartEmpty').style.display = valued.length ? 'none' : 'grid';
       if (!valued.length) return;
 
-      // ---- 横軸の位置 ----
-      ctx.font = '10px system-ui, sans-serif';
-      const n = points.length;
-      const padL = 42, padR = 14, padT = 14;
-      const cw0 = w - padL - padR;
+      // ---- 横軸の配置 ----
+      const FONT = '13px "Noto Sans JP", system-ui, sans-serif';
+      const FONT_S = '12px "Noto Sans JP", system-ui, sans-serif';
+      ctx.font = FONT_S;
+      const padL = 48, padR = 16, padT = 18;
+      const cw = w - padL - padR;
+      const step = daily ? cw / selectedRangeDays : 0;
       // 日付ラベルが横に並ばないときは縦向きにする
-      const labelW = ctx.measureText('12/31').width;
-      const step = daily ? cw0 / Math.max(1, selectedRangeDays) : 0;
-      const rotate = daily && step < labelW + 6;
-      const padB = rotate ? 44 : 30;
-      const pad = { l: padL, r: padR, t: padT, b: padB };
-      const cw = cw0;
+      const rotate = daily && step < ctx.measureText('12/31').width + 8;
+      const pad = { l: padL, r: padR, t: padT, b: rotate ? 50 : 34 };
       const ch = h - pad.t - pad.b;
-      // 日平均は各日の「枠の中央」に点を置く
+      // 日ごとの点は各日の枠の中央に置く
       const xOf = daily
         ? (i => pad.l + step * (i + 0.5))
         : (t => pad.l + cw * (t - rangeStart) / (now - rangeStart));
@@ -1335,39 +1551,55 @@
       const margin = (max - min) * 0.12;
       min -= margin;
       max += margin;
+      if (isGas) { min = -0.15; max = 1.15; }
+      // 温度グラフでは自動運転の上限温度が範囲に入るように調整
+      if (isTemp && Number.isFinite(temperatureSettings.upper)) {
+        if (temperatureSettings.upper > max) max = temperatureSettings.upper + margin;
+        if (temperatureSettings.upper < min) min = temperatureSettings.upper - margin;
+      }
       const yOf = v => pad.t + ch * (max - v) / (max - min);
 
+      ctx.font = FONT;
       ctx.lineWidth = 1;
-      ctx.strokeStyle = '#e5ebf0';
-      ctx.fillStyle = '#738391';
-      for (let i = 0; i < 5; i++) {
-        const y = pad.t + ch * i / 4;
-        ctx.beginPath();
-        ctx.moveTo(pad.l, y);
-        ctx.lineTo(w - pad.r, y);
-        ctx.stroke();
-        const v = max - (max - min) * i / 4;
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(v.toFixed(selectedField === '3' ? 0 : 1), pad.l - 7, y);
+      ctx.strokeStyle = '#eceef1';
+      ctx.fillStyle = '#6b6f76';
+      if (isGas) {
+        [[1, '検知'], [0, 'なし']].forEach(([v, text]) => {
+          const y = yOf(v);
+          ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+          ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+          ctx.fillText(text, pad.l - 7, y);
+        });
+      } else {
+        for (let i = 0; i < 5; i++) {
+          const y = pad.t + ch * i / 4;
+          ctx.beginPath();
+          ctx.moveTo(pad.l, y);
+          ctx.lineTo(w - pad.r, y);
+          ctx.stroke();
+          const v = max - (max - min) * i / 4;
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(v.toFixed(1), pad.l - 7, y);
+        }
       }
 
       // ---- 横軸の目盛りとラベル ----
-      ctx.fillStyle = '#738391';
-      ctx.strokeStyle = '#eef2f5';
+      ctx.font = FONT_S;
+      ctx.strokeStyle = '#f1f3f5';
       if (daily) {
-        // 全日付を表示。狭すぎる場合（1日あたり9px未満）は1日おきにラベルを付ける
-        const every = rotate && step < 9 ? 2 : 1;
-        slots.forEach((s, i) => {
+        // すべての日付を表示。1日あたり11px未満のときだけ1日おきにラベルを付ける（目盛りは毎日）
+        const every = rotate && step < 11 ? 2 : 1;
+        slots.forEach((sl, i) => {
           const x = xOf(i);
           ctx.beginPath();
           ctx.moveTo(x, pad.t);
           ctx.lineTo(x, pad.t + ch);
           ctx.stroke();
-          if ((slots.length - 1 - i) % every) return;   // 今日を必ず表示
-          const label = `${s.date.getMonth() + 1}/${s.date.getDate()}`;
-          const dow = s.date.getDay();
-          ctx.fillStyle = dow === 0 ? '#c53d42' : dow === 6 ? '#2276a8' : '#738391';
+          if ((slots.length - 1 - i) % every) return;   // 今日は必ず表示
+          const label = `${sl.date.getMonth() + 1}/${sl.date.getDate()}`;
+          const dow = sl.date.getDay();
+          ctx.fillStyle = dow === 0 ? '#e03131' : dow === 6 ? '#2f6fdb' : '#6b6f76';
           if (rotate) {
             ctx.save();
             ctx.translate(x, pad.t + ch + 6);
@@ -1379,63 +1611,87 @@
           } else {
             ctx.textAlign = 'center';
             ctx.textBaseline = 'top';
-            ctx.fillText(label, x, pad.t + ch + 8);
+            ctx.fillText(label, x, pad.t + ch + 9);
           }
         });
       } else {
-        // 24時間：3時間ごとの時刻
+        // 24時間：3時間ごとの時刻（0時は日付）
         const tick = new Date(rangeStart);
         tick.setMinutes(0, 0, 0);
         if (tick.getTime() < rangeStart) tick.setHours(tick.getHours() + 1);
         while (tick.getHours() % 3) tick.setHours(tick.getHours() + 1);
+        ctx.fillStyle = '#6b6f76';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         for (let t = tick.getTime(); t <= now; t += 3 * 60 * 60 * 1000) {
           const x = xOf(t);
-          if (x < pad.l || x > w - pad.r) continue;
           ctx.beginPath();
           ctx.moveTo(x, pad.t);
           ctx.lineTo(x, pad.t + ch);
           ctx.stroke();
           const d = new Date(t);
-          const label = d.getHours() === 0 ? `${d.getMonth() + 1}/${d.getDate()}` : `${d.getHours()}時`;
-          ctx.fillText(label, x, pad.t + ch + 8);
+          ctx.fillText(d.getHours() === 0 ? `${d.getMonth() + 1}/${d.getDate()}` : `${d.getHours()}時`, x, pad.t + ch + 9);
         }
       }
 
-      // ---- 折れ線（欠測で切る） ----
+      // ---- 上限温度の点線 ----
+      if (isTemp && Number.isFinite(temperatureSettings.upper)) {
+        const yu = yOf(temperatureSettings.upper);
+        ctx.save();
+        ctx.setLineDash([6, 5]);
+        ctx.strokeStyle = 'rgba(245,159,0,.7)';
+        ctx.beginPath();
+        ctx.moveTo(pad.l, yu);
+        ctx.lineTo(w - pad.r, yu);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = '#c77700';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(`上限 ${temperatureSettings.upper}℃`, pad.l + 6, yu - 4);
+      }
+
+      // ---- 折れ線（欠測で切る。ガスは階段状） ----
       const pos = points.map((p, i) => ({ x: daily ? xOf(i) : xOf(p.t), y: p.v === null ? null : yOf(p.v) }));
-      ctx.strokeStyle = '#2276a8';
-      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = lineColor;
+      ctx.lineWidth = 3;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       ctx.beginPath();
-      let drawing = false;
+      let prev = null;
       pos.forEach(p => {
-        if (p.y === null) { drawing = false; return; }
-        if (drawing) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y);
-        drawing = true;
+        if (p.y === null) { prev = null; return; }
+        if (!prev) ctx.moveTo(p.x, p.y);
+        else {
+          if (isGas) ctx.lineTo(p.x, prev.y);
+          ctx.lineTo(p.x, p.y);
+        }
+        prev = p;
       });
-      ctx.stroke();
+      // ガスの日ごと表示は線でつながず、点（検知＝赤）だけで示す
+      if (!(daily && isGas)) ctx.stroke();
 
-      if (daily || valued.length < 60) {
-        ctx.fillStyle = '#2276a8';
-        pos.forEach(p => {
+      // 点：日ごと表示では毎日、24時間は点が少ないときだけ
+      if (daily || (valued.length < 60 && !isGas)) {
+        pos.forEach((p, i) => {
           if (p.y === null) return;
           ctx.beginPath();
-          ctx.arc(p.x, p.y, daily && selectedRangeDays <= 7 ? 4 : 3, 0, Math.PI * 2);
+          const big = daily && (selectedRangeDays <= 7 || (isGas && points[i].v >= 1));
+          ctx.arc(p.x, p.y, big ? 5.5 : 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = isGas && points[i].v >= 1 ? '#e03131' : lineColor;
           ctx.fill();
         });
       }
 
-      // 7日表示では点の上に平均値を表示
-      if (daily && selectedRangeDays <= 7) {
-        ctx.fillStyle = '#123b5d';
+      // 7日表示では点の上に平均値を表示（ガスは除く）
+      if (daily && selectedRangeDays <= 7 && !isGas) {
+        ctx.font = FONT_S;
+        ctx.fillStyle = '#222';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
         pos.forEach((p, i) => {
           if (p.y === null) return;
-          ctx.fillText(points[i].v.toFixed(selectedField === '3' ? 0 : 1), p.x, Math.max(pad.t + 10, p.y - 7));
+          ctx.fillText(points[i].v.toFixed(1), p.x, Math.max(pad.t + 12, p.y - 8));
         });
       }
     }
@@ -1461,6 +1717,7 @@
     setupDashboardFeatures();
 
     refresh();
+    loadWakeBaseline();
     refreshLatestAudio();
 
     const refreshInterval = Math.max(30000, Number(cfg.refreshMs) || 30000);
