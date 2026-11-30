@@ -131,35 +131,19 @@
       <article class="metric-card"><div class="metric-label">ドア</div><div class="state-value" id="door">--</div><div class="metric-foot">開閉センサー</div></article>
     </section>
     <section class="control-settings" aria-labelledby="controlSettingsTitle">
-      <h2 id="controlSettingsTitle">自動運転の温度設定</h2>
-      <p class="muted">上限温度・下限温度を設定し、「変更する」を押すとSupabase経由でRaspberry Piに送信します。</p>
+      <h2 id="controlSettingsTitle">WBGTによる自動運転</h2>
+      <p class="muted">温度・湿度から推定した暑さ指数（WBGT）で、サーキュレーターを自動でON／OFFします。</p>
       <div class="temperature-setting-row">
         <div>
-          <strong>上限温度</strong>
-          <p class="muted">この温度以上でONにする設定</p>
+          <strong>現在の暑さ指数</strong>
+          <p class="muted">温度・湿度からの簡易推定値</p>
         </div>
         <div class="temperature-stepper">
-          <button type="button" class="temperature-step" data-temp-target="upper" data-temp-delta="-1" aria-label="上限温度を1度下げる">−</button>
-          <output id="autoUpperLimit" class="temperature-value" aria-live="polite">28</output><span>℃</span>
-          <button type="button" class="temperature-step" data-temp-target="upper" data-temp-delta="1" aria-label="上限温度を1度上げる">＋</button>
+          <output id="currentWBGT" class="temperature-value" aria-live="polite">--.-</output><span>℃</span>
         </div>
       </div>
-      <div class="temperature-setting-row">
-        <div>
-          <strong>下限温度</strong>
-          <p class="muted">この温度以下でOFFにする設定</p>
-        </div>
-        <div class="temperature-stepper">
-          <button type="button" class="temperature-step" data-temp-target="lower" data-temp-delta="-1" aria-label="下限温度を1度下げる">−</button>
-          <output id="autoLowerLimit" class="temperature-value" aria-live="polite">26</output><span>℃</span>
-          <button type="button" class="temperature-step" data-temp-target="lower" data-temp-delta="1" aria-label="下限温度を1度上げる">＋</button>
-        </div>
-      </div>
-      <p id="temperatureSettingsStatus" class="muted" role="status" aria-live="polite">設定を読み込んでいます。</p>
-      <div class="button-row" style="margin:10px 0">
-        <button type="button" id="applyTemperatureSettings" class="primary-btn">変更する</button>
-        <button type="button" id="resetTemperatureSettings" class="secondary-btn">初期値に戻す</button>
-      </div>
+      <p id="wbgtStatus" class="muted" role="status" aria-live="polite">WBGTを計算しています。</p>
+      <p class="muted">推定WBGT 25℃以上でON、21℃以下でOFF。21～25℃は現在の状態を維持します。</p>
     </section>
     <div class="dashboard-grid">
       <section class="panel" aria-labelledby="fanTitle">
