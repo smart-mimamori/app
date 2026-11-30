@@ -161,42 +161,9 @@
     let acknowledgedCallEventId = localStorage.getItem(CALL_ACK_EVENT_ID_KEY) || '';
     let callEventsInitialized = Boolean(latestCallEventId);
 
-    // 自動運転の温度しきい値（変更するボタンでSupabaseへ送信）
-    const TEMP_SETTINGS_KEY = 'indoorMonitorTemperatureSettings';
-    const DEFAULT_TEMP_SETTINGS = { upper: 28, lower: 26 };
-    let temperatureSettings = loadTemperatureSettings();
-
-    function loadTemperatureSettings() {
-      try {
-        const saved = JSON.parse(localStorage.getItem(TEMP_SETTINGS_KEY) || 'null');
-        if (
-          saved &&
-          Number.isFinite(Number(saved.upper)) &&
-          Number.isFinite(Number(saved.lower)) &&
-          Number(saved.upper) >= 15 &&
-          Number(saved.upper) <= 40 &&
-          Number(saved.lower) >= 15 &&
-          Number(saved.lower) <= 40 &&
-          Number(saved.upper) > Number(saved.lower)
-        ) {
-          return { upper: Number(saved.upper), lower: Number(saved.lower) };
-        }
-      } catch (error) {
-        console.warn('温度設定を読み込めませんでした:', error);
-      }
-      return { ...DEFAULT_TEMP_SETTINGS };
-    }
-
-    function saveTemperatureSettings() {
-      try {
-        localStorage.setItem(TEMP_SETTINGS_KEY, JSON.stringify(temperatureSettings));
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '未送信の変更があります。実機へ反映するには「変更する」を押してください。';
-      } catch (error) {
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '保存できませんでした。ブラウザの保存設定を確認してください。';
-      }
-    }
+    // WBGT自動運転のしきい値（Raspberry Pi側と同じ固定値）
+    const WBGT_ON_THRESHOLD = 25.0;
+    const WBGT_OFF_THRESHOLD = 21.0;
 
     const DEVICE_SETTINGS_TABLE = cfg.deviceSettingsTable || 'device_settings';
 
@@ -207,10 +174,6 @@
         throw new Error('config.js のSupabase URL／公開キーを確認してください。');
       }
       const payload = { id: 1, updated_at: new Date().toISOString() };
-      if (parts.includes('temp')) {
-        payload.upper_temp = temperatureSettings.upper;
-        payload.lower_temp = temperatureSettings.lower;
-      }
       if (parts.includes('fan')) {
         payload.mode = dashboardSettings.fanMode === 'MANUAL' ? 'manual' : 'auto';
         payload.manual_state = dashboardSettings.fanOn ? 'on' : 'off';
@@ -248,15 +211,13 @@
     }
 
     // ===== Supabaseの現在の設定を読み取り、画面に反映する =====
-    // 温度の＋／－を押したまま未送信のあいだは、温度だけ上書きしない。
-    let temperatureDirty = false;
     let fanSending = false;
     let deviceSyncing = false;
 
     async function fetchDeviceSettings() {
       const base = String(cfg.supabaseUrl).replace(/\/+$/, '');
       const url = `${base}/rest/v1/${encodeURIComponent(DEVICE_SETTINGS_TABLE)}` +
-        '?id=eq.1&select=upper_temp,lower_temp,mode,manual_state,updated_at';
+        '?id=eq.1&select=mode,manual_state,updated_at';
       const response = await fetch(url, { headers: await authHeaders(), cache: 'no-store' });
       if (!response.ok) {
         const detail = await response.text().catch(() => '');
@@ -272,20 +233,6 @@
       try {
         const row = await fetchDeviceSettings();
         if (!row) return;
-        const upper = Number(row.upper_temp);
-        const lower = Number(row.lower_temp);
-        const validTemp = Number.isFinite(upper) && Number.isFinite(lower) &&
-          lower >= 15 && upper <= 40 && upper > lower;
-        if (validTemp && !temperatureDirty) {
-          temperatureSettings = { upper, lower };
-          try { localStorage.setItem(TEMP_SETTINGS_KEY, JSON.stringify(temperatureSettings)); } catch (_) {}
-          renderTemperatureSettings();
-          if (showStatus && $('temperatureSettingsStatus')) {
-            const t = row.updated_at ? new Date(row.updated_at) : null;
-            const when = t && !isNaN(t) ? t.toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-            $('temperatureSettingsStatus').textContent = `現在の実機設定を読み込みました${when ? `（最終更新 ${when}）` : ''}。`;
-          }
-        }
         if (!fanSending && row.mode) {
           const mode = String(row.mode).toLowerCase() === 'manual' ? 'MANUAL' : 'AUTO';
           const on = String(row.manual_state).toLowerCase() === 'on';
@@ -298,100 +245,13 @@
         }
       } catch (error) {
         console.warn('機器設定の読み込みエラー:', error);
-        if (showStatus && $('temperatureSettingsStatus')) {
-          $('temperatureSettingsStatus').textContent = `実機の設定を読み込めませんでした：${error.message}`;
+        if (showStatus && $('fanControlStatus')) {
+          $('fanControlStatus').textContent = `実機の設定を読み込めませんでした：${error.message}`;
         }
       } finally {
         deviceSyncing = false;
       }
     }
-
-    function renderTemperatureSettings() {
-      if ($('autoUpperLimit')) $('autoUpperLimit').textContent = String(temperatureSettings.upper);
-      if ($('autoLowerLimit')) $('autoLowerLimit').textContent = String(temperatureSettings.lower);
-      document.querySelectorAll('[data-temp-target]').forEach(button => {
-        const target = button.dataset.tempTarget;
-        const delta = Number(button.dataset.tempDelta);
-        const next = temperatureSettings[target] + delta;
-        button.disabled = next < 15 || next > 40 ||
-          (target === 'upper' && next <= temperatureSettings.lower) ||
-          (target === 'lower' && next >= temperatureSettings.upper);
-      });
-    }
-
-    function changeTemperatureSetting(target, delta) {
-      const next = temperatureSettings[target] + delta;
-      if (!Number.isFinite(next) || next < 15 || next > 40) return;
-
-      if (target === 'upper' && next <= temperatureSettings.lower) {
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '上限温度は下限温度より高く設定してください。';
-        return;
-      }
-      if (target === 'lower' && next >= temperatureSettings.upper) {
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '下限温度は上限温度より低く設定してください。';
-        return;
-      }
-
-      temperatureSettings[target] = next;
-      temperatureDirty = true;
-      renderTemperatureSettings();
-      saveTemperatureSettings();
-    }
-
-    function setupTemperatureSettings() {
-      renderTemperatureSettings();
-      document.querySelectorAll('[data-temp-target]').forEach(button => {
-        button.addEventListener('click', () => {
-          changeTemperatureSetting(
-            button.dataset.tempTarget,
-            Number(button.dataset.tempDelta)
-          );
-        });
-      });
-
-      const applyButton = $('applyTemperatureSettings');
-      if (applyButton) {
-        applyButton.addEventListener('click', async () => {
-          if (temperatureSettings.upper <= temperatureSettings.lower) {
-            const status = $('temperatureSettingsStatus');
-            if (status) status.textContent = '上限温度は下限温度より高く設定してください。';
-            return;
-          }
-          applyButton.disabled = true;
-          try {
-            const ok = await sendCurrentDeviceSettings(
-              ['temp'],
-              'temperatureSettingsStatus',
-              'Supabaseに保存しました。Raspberry Piが設定を取得すると反映されます。'
-            );
-            if (ok) {
-              temperatureDirty = false;
-              try { localStorage.setItem(TEMP_SETTINGS_KEY, JSON.stringify(temperatureSettings)); } catch (_) {}
-            }
-          } finally {
-            applyButton.disabled = false;
-          }
-        });
-      }
-
-      const resetButton = $('resetTemperatureSettings');
-      if (resetButton) {
-        resetButton.addEventListener('click', () => {
-          temperatureSettings = { ...DEFAULT_TEMP_SETTINGS };
-          temperatureDirty = true;
-          renderTemperatureSettings();
-          saveTemperatureSettings();
-        });
-      }
-
-      const status = $('temperatureSettingsStatus');
-      if (status) status.textContent = '実機の設定を読み込んでいます…';
-      syncDeviceSettings({ showStatus: true });
-    }
-
-
 
     // 追加ダッシュボード機能は現段階ではWebブラウザ内で動作します。
     const DASHBOARD_KEY = 'indoorMonitorDashboardSettings';
@@ -574,7 +434,7 @@
       const status = $('fanControlStatus');
       if (status) {
         status.textContent = dashboardSettings.fanMode === 'AUTO'
-          ? '自動モードです。温度設定は「変更する」で送信し、モード変更はSupabaseへ送信します。'
+          ? '自動モードです。推定WBGT 25℃以上でON、21℃以下でOFFになります。'
           : '手動モードです。ON／OFF／風量UP／DOWNをSupabase経由でRaspberry Piへ送信します。';
       }
     }
@@ -1082,6 +942,27 @@
       if (!f) return;
       if ($('temperature')) $('temperature').textContent = fmtNum(f.field1);
       if ($('humidity')) $('humidity').textContent = fmtNum(f.field2);
+      const t = Number(f.field1);
+      const rh = Number(f.field2);
+      const wbgtValid = f.field1 !== null && f.field1 !== undefined && f.field1 !== '' &&
+        f.field2 !== null && f.field2 !== undefined && f.field2 !== '' &&
+        Number.isFinite(t) && Number.isFinite(rh) && rh >= 0 && rh <= 100;
+      if ($('currentWBGT')) {
+        if (wbgtValid) {
+          const wbgt = 0.735 * t + 0.0374 * rh + 0.00292 * t * rh - 4.064;
+          $('currentWBGT').textContent = wbgt.toFixed(1);
+          if ($('wbgtStatus')) {
+            $('wbgtStatus').textContent = wbgt >= WBGT_ON_THRESHOLD
+              ? '熱中症リスクが高まっています。自動運転ではサーキュレーターONの対象です。'
+              : wbgt <= WBGT_OFF_THRESHOLD
+                ? '暑さ指数が低下しています。自動運転ではサーキュレーターOFFの対象です。'
+                : '中間の暑さ指数です。自動運転では現在のON／OFF状態を維持します。';
+          }
+        } else {
+          $('currentWBGT').textContent = '--.-';
+          if ($('wbgtStatus')) $('wbgtStatus').textContent = '温度・湿度データが不足しているためWBGTを計算できません。';
+        }
+      }
       if ($('gas')) {
         const noData = f.field3 === null || f.field3 === undefined || f.field3 === '' || !Number.isFinite(Number(f.field3));
         $('gas').textContent = noData ? '--' : (isGasDetected(f.field3) ? '検知あり' : '検知なし');
@@ -1552,11 +1433,6 @@
       min -= margin;
       max += margin;
       if (isGas) { min = -0.15; max = 1.15; }
-      // 温度グラフでは自動運転の上限温度が範囲に入るように調整
-      if (isTemp && Number.isFinite(temperatureSettings.upper)) {
-        if (temperatureSettings.upper > max) max = temperatureSettings.upper + margin;
-        if (temperatureSettings.upper < min) min = temperatureSettings.upper - margin;
-      }
       const yOf = v => pad.t + ch * (max - v) / (max - min);
 
       ctx.font = FONT;
@@ -1634,23 +1510,6 @@
         }
       }
 
-      // ---- 上限温度の点線 ----
-      if (isTemp && Number.isFinite(temperatureSettings.upper)) {
-        const yu = yOf(temperatureSettings.upper);
-        ctx.save();
-        ctx.setLineDash([6, 5]);
-        ctx.strokeStyle = 'rgba(245,159,0,.7)';
-        ctx.beginPath();
-        ctx.moveTo(pad.l, yu);
-        ctx.lineTo(w - pad.r, yu);
-        ctx.stroke();
-        ctx.restore();
-        ctx.fillStyle = '#c77700';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'bottom';
-        ctx.fillText(`上限 ${temperatureSettings.upper}℃`, pad.l + 6, yu - 4);
-      }
-
       // ---- 折れ線（欠測で切る。ガスは階段状） ----
       const pos = points.map((p, i) => ({ x: daily ? xOf(i) : xOf(p.t), y: p.v === null ? null : yOf(p.v) }));
       ctx.strokeStyle = lineColor;
@@ -1713,7 +1572,6 @@
       .then(() => syncServiceWorkerPreferences())
       .catch(error => console.warn('Service Worker登録エラー:', error));
 
-    setupTemperatureSettings();
     setupDashboardFeatures();
 
     refresh();
@@ -1723,7 +1581,7 @@
     const refreshInterval = Math.max(30000, Number(cfg.refreshMs) || 30000);
     setInterval(refresh, refreshInterval);
 
-    // 他の端末で変えた温度・運転モードを取り込む
+    // 他の端末で変えた運転モードを取り込む
     setInterval(() => { if (!document.hidden) syncDeviceSettings(); }, 15000);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) syncDeviceSettings();
